@@ -151,6 +151,32 @@ def test_worker_persist_resume_and_no_key(tmp_path, plan):
     assert cfg.api_key == "sk-test-secret"
 
 
+def test_batch_snapshot_encrypted_key_and_qc(tmp_path, monkeypatch, plan):
+    monkeypatch.setenv("JUDGE_SECRET_KEY", "test-only-master-secret")
+    store = Store(tmp_path / "jobs")
+    ds = csv_ds()
+    job = store.create(ds, plan, [], {"api": APIConfig(mock=False, model="judge-a").model_dump()},
+                       [0, 1], "c2", batch_name="十一月回归", description="教育场景", tags=["教育"])
+    secret = "sk-historical-secret"
+    assert store.save_api_key(job, secret)
+    assert store.load_api_key(job) == secret
+    meta = store.meta(job)
+    assert meta["batch_name"] == "十一月回归"
+    assert meta["credential_saved"] is True
+    assert secret not in json.dumps(meta, ensure_ascii=False)
+    assert secret.encode() not in (store.path(job) / "credential.bin").read_bytes()
+
+    store.save_qc(job, 0, "不通过", "事实错误", 45, "答案与资料冲突", "reviewer-a")
+    qc = store.qc_results(job)
+    assert qc[0]["decision"] == "不通过"
+    assert qc[0]["issue_type"] == "事实错误"
+    assert qc[0]["reviewer"] == "reviewer-a"
+    store.update_batch(job, name="十一月回归（修订名称）", archived=True)
+    listed = store.list()[0]
+    assert listed["name"] == "十一月回归（修订名称）"
+    assert listed["archived"] is True
+
+
 def test_redaction():
     assert redact({"api_key": "secret", "value": "xsecretx"}, "secret") == {"value": "x[REDACTED]x"}
 

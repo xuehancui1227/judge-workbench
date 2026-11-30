@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+import launcher
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -12,6 +14,22 @@ def test_batch_windows_format():
     assert raw.isascii(), "Keep the cmd bootstrap ASCII-only to avoid codepage issues"
     assert b"\r\n" in raw
     assert b"\n" not in raw.replace(b"\r\n", b"")
+
+
+def test_launcher_loads_local_env_without_overriding_process_env(tmp_path, monkeypatch):
+    (tmp_path / ".env").write_text(
+        "JUDGE_LOGIN_KEY=from-file\nJUDGE_LOGIN_TTL='1800'\nINVALID-KEY=nope\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setenv("JUDGE_LOGIN_KEY", "from-process")
+    monkeypatch.delenv("JUDGE_LOGIN_TTL", raising=False)
+
+    launcher.load_local_env()
+
+    assert os.environ["JUDGE_LOGIN_KEY"] == "from-process"
+    assert os.environ["JUDGE_LOGIN_TTL"] == "1800"
+    assert "INVALID-KEY" not in os.environ
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows cmd regression")

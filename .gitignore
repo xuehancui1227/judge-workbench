@@ -1,5 +1,6 @@
 # Python virtual environments and caches
 .venv/
+web/node_modules/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -16,7 +17,9 @@ data/
 # Secrets and local configuration
 .env
 .env.*
+!.env.example
 .streamlit/secrets.toml
+.judge_credential_key
 
 # Runtime logs
 *.log

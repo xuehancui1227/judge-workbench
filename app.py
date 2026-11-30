@@ -38,6 +38,280 @@ def registry():
 store = Store(Path(os.environ.get("JUDGE_DATA_DIR", str(ROOT / "data"))) / "jobs")
 
 
+def dimension_scores(flat: dict) -> list[float]:
+    technical = {"judge_input_tokens", "judge_output_tokens", "judge_cost"}
+    return [value for key, value in flat.items()
+            if key.startswith("judge_") and key not in technical
+            and isinstance(value, (int, float)) and not isinstance(value, bool)]
+
+
+def qc_candidate(flat: dict) -> bool:
+    if flat.get("judge_needs_review") or flat.get("judge_overall_pass") is False:
+        return True
+    if flat.get("judge_status") not in {"completed", "mock"}:
+        return True
+    return any(score <= 2 for score in dimension_scores(flat))
+
+
+def qc_reason(flat: dict) -> str:
+    reasons = []
+    if flat.get("judge_needs_review"):
+        reasons.append("Judge 标记复核")
+    if flat.get("judge_overall_pass") is False:
+        reasons.append("Judge 不通过")
+    if flat.get("judge_status") not in {"completed", "mock"}:
+        reasons.append("运行异常或证据不足")
+    if any(value <= 2 for value in dimension_scores(flat)):
+        reasons.append("维度异常低分")
+    return " / ".join(dict.fromkeys(reasons)) or "抽样复核"
+
+
+def qc_export_fields(item: dict | None) -> dict:
+    if not item:
+        return {}
+    return {
+        "qc_decision": item["decision"], "qc_issue_type": item["issue_type"],
+        "qc_score": item["score"], "qc_comment": item["comment"],
+        "qc_reviewer": item["reviewer"],
+        "qc_updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["updated"])),
+    }
+
+
+def batch_status(job_id: str, meta: dict, results: dict) -> str:
+    worker = registry().workers.get(job_id)
+    if worker and worker.thread.is_alive():
+        return {"paused": "已暂停", "stopping": "停止中"}.get(worker.state, "运行中")
+    if len(results) < len(meta.get("selected", [])):
+        return "待恢复"
+    queue = [i for i, payload in results.items() if qc_candidate(payload["flat"])]
+    reviewed = store.qc_results(job_id)
+    if any(i not in reviewed for i in queue):
+        return "待人工 QC"
+    return "已完成"
+
+
+def show_batch_center(cfg: APIConfig):
+    st.title("评测批次")
+    st.caption("每个批次固定保存提测文件、评测方案、参考资料和模型配置快照。")
+    jobs = store.list()
+    show_archived = st.toggle("显示已归档批次", value=False)
+    visible = [item for item in jobs if show_archived or not item["archived"]]
+    running = sum(bool((worker := registry().workers.get(item["id"])) and worker.thread.is_alive()) for item in visible)
+    pending_qc = 0
+    completed = 0
+    rows = []
+    for item in visible:
+        meta = store.meta(item["id"])
+        results = store.results(item["id"])
+        qc = store.qc_results(item["id"])
+        queue = [i for i, payload in results.items() if qc_candidate(payload["flat"])]
+        pending_qc += sum(i not in qc for i in queue)
+        status = batch_status(item["id"], meta, results)
+        completed += status == "已完成"
+        rows.append({
+            "批次名称": item["name"], "状态": status,
+            "文件 / Sheet": f"{meta['filename']} / {meta.get('sheet') or '默认'}",
+            "Judge 模型": meta.get("settings", {}).get("api", {}).get("model") or "演示模式",
+            "运行进度": f"{len(results)} / {len(meta.get('selected', []))}",
+            "QC 进度": f"{sum(i in qc for i in queue)} / {len(queue)}",
+            "最近更新": time.strftime("%Y-%m-%d %H:%M", time.localtime(item["updated"])),
+        })
+    a, b, c, d = st.columns(4)
+    a.metric("全部批次", len(visible))
+    b.metric("正在运行", running)
+    c.metric("待人工 QC", pending_qc)
+    d.metric("已完成", completed)
+    if not visible:
+        st.info("还没有评测批次。请进入“评测方案”，完成上传、方案确认并创建第一个批次。")
+        return
+    query = st.text_input("搜索批次", placeholder="输入批次名称、文件名或模型")
+    if query:
+        needle = query.lower()
+        kept = [i for i, row in enumerate(rows) if needle in " ".join(map(str, row.values())).lower()]
+        visible = [visible[i] for i in kept]
+        rows = [rows[i] for i in kept]
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+    if not visible:
+        st.caption("没有符合条件的批次。")
+        return
+    chosen_id = st.selectbox("查看批次详情", [item["id"] for item in visible],
+                             format_func=lambda value: next(item["name"] for item in visible if item["id"] == value))
+    meta = store.meta(chosen_id)
+    results = store.results(chosen_id)
+    qc = store.qc_results(chosen_id)
+    queue = [i for i, payload in results.items() if qc_candidate(payload["flat"])]
+    st.subheader(meta.get("batch_name") or meta["plan"]["name"])
+    st.caption(f"批次编号 {chosen_id[:8]} · {batch_status(chosen_id, meta, results)} · 创建于 "
+               f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(meta['created']))}")
+    left, middle, right = st.columns([2, 1, 1])
+    left.write(meta.get("description") or "暂无批次说明")
+    if middle.button("重新运行", type="primary", use_container_width=True, key="rerun_batch"):
+        try:
+            saved_cfg = APIConfig.model_validate(meta["settings"]["api"])
+            saved_cfg.api_key = store.load_api_key(chosen_id) or cfg.api_key
+            if not saved_cfg.mock and not saved_cfg.api_key:
+                raise ValueError("该批次没有可复用凭据，请在左侧输入 API Key 后重试")
+            registry().launch(store, chosen_id, saved_cfg, "all")
+            st.success("已使用原批次方案、模型和参考资料重新运行；历史 Key 未做额外校验。")
+            st.rerun()
+        except Exception as e:
+            st.error(str(e) if isinstance(e, ValueError) else "重新运行失败")
+    with right.popover("•••", use_container_width=True):
+        new_name = st.text_input("重命名批次", value=meta.get("batch_name") or meta["plan"]["name"], key="rename_batch")
+        if st.button("保存名称", use_container_width=True):
+            store.update_batch(chosen_id, name=new_name)
+            st.rerun()
+        clone_name = st.text_input("副本名称", value=(meta.get("batch_name") or meta["plan"]["name"]) + " · 副本",
+                                   key="clone_batch_name")
+        if st.button("复制为新批次", use_container_width=True):
+            try:
+                dataset = load_dataset((store.path(chosen_id) / "source.bin").read_bytes(), meta["filename"],
+                                       meta["sheet"], meta["header_row"], meta["json_root"])
+                cloned_id = store.create(dataset, Plan.model_validate(meta["plan"]), meta.get("references", []),
+                                         meta["settings"], meta["selected"], meta["anchor"],
+                                         batch_name=clone_name, description=meta.get("description", ""),
+                                         tags=meta.get("tags", []))
+                historical_key = store.load_api_key(chosen_id) if meta.get("credential_saved") else ""
+                if historical_key:
+                    store.save_api_key(cloned_id, historical_key)
+                st.success("已复制为新批次草稿；配置和凭据保持不可见。")
+                st.rerun()
+            except Exception as e:
+                st.error(str(e) if isinstance(e, ValueError) else "复制批次失败")
+        archive_label = "取消归档" if meta.get("archived") else "归档批次"
+        if st.button(archive_label, use_container_width=True):
+            store.update_batch(chosen_id, archived=not meta.get("archived", False))
+            st.rerun()
+
+    overview_tab, plan_snapshot_tab, refs_tab, model_tab, result_tab, qc_tab = st.tabs(
+        ["概览", "规则与方案", "参考资料", "模型配置", "运行结果", "人工 QC"])
+    with overview_tab:
+        x, y, z = st.columns(3)
+        x.metric("运行进度", f"{len(results)} / {len(meta.get('selected', []))}")
+        y.metric("QC 进度", f"{sum(i in qc for i in queue)} / {len(queue)}")
+        z.metric("待处理", sum(i not in qc for i in queue))
+        st.write("**输入快照**", meta["filename"], "·", meta.get("sheet") or "默认数据单元")
+        st.caption(f"数据指纹：{meta.get('dataset_hash', '')}")
+        snapshot = {key: value for key, value in meta.items()
+                    if key not in {"credential_saved"}}
+        snapshot["credential"] = "已安全保存（不可查看）" if meta.get("credential_saved") else "未保存"
+        st.download_button("导出配置快照（不含 Key）", json.dumps(snapshot, ensure_ascii=False, indent=2),
+                           file_name=f"{chosen_id[:8]}-config-snapshot.json", mime="application/json")
+    with plan_snapshot_tab:
+        plan = meta["plan"]
+        st.markdown(f"#### {plan['name']} · v{plan.get('version', '1.0')}")
+        st.write("**评测目标：**", plan.get("evaluation_target", ""))
+        st.write("**通过条件：**", plan.get("pass_condition", ""))
+        with st.expander("查看原始裁判规则"):
+            st.text(plan.get("original_rules", ""))
+        st.json({"dimensions": plan.get("dimensions", []), "rules": plan.get("rules", [])})
+    with refs_tab:
+        if meta.get("references"):
+            st.dataframe([{"资料": ref.get("name"), "使用方式": ref.get("mode"),
+                           "必需证据": bool(ref.get("required")), "片段数": len(ref.get("chunks", []))}
+                          for ref in meta["references"]], hide_index=True, use_container_width=True)
+        else:
+            st.caption("本批次未使用参考资料。")
+    with model_tab:
+        api = meta.get("settings", {}).get("api", {})
+        st.json({key: value for key, value in api.items() if key != "api_key"})
+        if meta.get("credential_saved"):
+            st.success("API Key 已加密保存 · 不可查看 · 可用于恢复和重新运行")
+        else:
+            st.warning("未保存历史 Key；恢复或重新运行时需要重新输入。")
+    with result_tab:
+        merged = [{"数据行": i + 1, **payload["flat"], **qc_export_fields(qc.get(i))}
+                  for i, payload in results.items()]
+        st.dataframe(merged, use_container_width=True, hide_index=True)
+    with qc_tab:
+        st.metric("人工 QC", f"{sum(i in qc for i in queue)} / {len(queue)}")
+        st.caption("此处与左侧“人工 QC”工作台使用同一份数据；在任一入口提交都会同步更新。")
+        if queue:
+            st.dataframe([{"数据行": i + 1, "入队原因": qc_reason(results[i]["flat"]),
+                           "QC 结论": qc.get(i, {}).get("decision", "待处理")}
+                          for i in queue], hide_index=True, use_container_width=True)
+        else:
+            st.caption("当前没有需要人工 QC 的条目。")
+
+
+def show_qc_center():
+    st.title("人工 QC")
+    st.caption("统一处理 Judge 标记复核、不通过、运行异常和维度异常低分的条目。")
+    jobs = [item for item in store.list() if not item["archived"]]
+    queue = []
+    history = []
+    progress = []
+    for item in jobs:
+        results = store.results(item["id"])
+        qc = store.qc_results(item["id"])
+        candidates = [i for i, payload in results.items() if qc_candidate(payload["flat"])]
+        for i in candidates:
+            entry = {"job_id": item["id"], "batch": item["name"], "row": i,
+                     "payload": results[i], "qc": qc.get(i)}
+            (history if i in qc else queue).append(entry)
+        progress.append({"批次": item["name"], "已完成": sum(i in qc for i in candidates),
+                         "总需 QC": len(candidates), "待处理": sum(i not in qc for i in candidates)})
+    a, b, c = st.columns(3)
+    a.metric("我的待处理", len(queue))
+    b.metric("已完成 QC", len(history))
+    c.metric("涉及批次", sum(bool(row["总需 QC"]) for row in progress))
+    queue_tab, progress_tab, history_tab = st.tabs(["我的待处理", "批次 QC 进度", "QC 历史"])
+    with queue_tab:
+        if not queue:
+            st.success("当前没有待处理 QC 条目。")
+        else:
+            batch_filter = st.selectbox("筛选批次", ["全部", *dict.fromkeys(item["batch"] for item in queue)])
+            filtered = [item for item in queue if batch_filter == "全部" or item["batch"] == batch_filter]
+            chosen = st.selectbox("选择待处理条目", range(len(filtered)),
+                                  format_func=lambda index: f"{filtered[index]['batch']} · 第 {filtered[index]['row'] + 1} 条 · {qc_reason(filtered[index]['payload']['flat'])}")
+            item = filtered[chosen]
+            meta = store.meta(item["job_id"])
+            dataset = load_dataset((store.path(item["job_id"]) / "source.bin").read_bytes(), meta["filename"],
+                                   meta["sheet"], meta["header_row"], meta["json_root"])
+            left, right = st.columns(2)
+            with left:
+                st.markdown("#### 原始用例")
+                st.json({dataset.columns.get(key, key): value for key, value in dataset.rows[item["row"]].items()})
+            with right:
+                st.markdown("#### Judge 结果")
+                st.json(item["payload"]["flat"])
+            st.info("入队原因：" + qc_reason(item["payload"]["flat"]))
+            with st.form("qc_form"):
+                decision = st.radio("人工结论", ["通过", "不通过", "无法判断"], horizontal=True)
+                issue = st.selectbox("问题分类", ["", "事实错误", "指令遵循", "人设与风格", "安全边界", "证据不足", "Judge 误判", "其他"])
+                score = st.number_input("人工评分（可选）", min_value=0.0, max_value=100.0, value=None, step=1.0)
+                comment = st.text_area("QC 说明")
+                reviewer = st.text_input("QC 人员", value=os.environ.get("JUDGE_REVIEWER", "当前用户"))
+                submitted = st.form_submit_button("提交并进入下一条", type="primary")
+            if submitted:
+                store.save_qc(item["job_id"], item["row"], decision, issue, score, comment, reviewer)
+                st.success("QC 结果已保存，并同步到批次详情和结果导出。")
+                st.rerun()
+    with progress_tab:
+        st.dataframe(progress, hide_index=True, use_container_width=True)
+    with history_tab:
+        st.dataframe([{"批次": item["batch"], "数据行": item["row"] + 1,
+                       "结论": item["qc"]["decision"], "问题分类": item["qc"]["issue_type"],
+                       "QC 人员": item["qc"]["reviewer"],
+                       "更新时间": time.strftime("%Y-%m-%d %H:%M", time.localtime(item["qc"]["updated"]))}
+                      for item in history], hide_index=True, use_container_width=True)
+
+
+def show_reference_center():
+    st.title("参考资料")
+    st.caption("当前阶段按批次保存资料快照；更新资料不会影响已经创建的批次。")
+    rows = []
+    for item in store.list():
+        for ref in store.meta(item["id"]).get("references", []):
+            rows.append({"资料": ref.get("name"), "所属批次": item["name"],
+                         "使用方式": ref.get("mode"), "必需证据": bool(ref.get("required")),
+                         "片段数": len(ref.get("chunks", []))})
+    if rows:
+        st.dataframe(rows, hide_index=True, use_container_width=True)
+    else:
+        st.info("暂无已冻结的参考资料快照。请在“评测方案”的上传步骤中添加资料。")
+
+
 def show_plan_diagnostic(payload):
     if not payload:
         return
@@ -125,9 +399,28 @@ def get_config():
         return cfg
 
 
+navigation_items = ["评测批次", "评测方案", "人工 QC", "参考资料", "系统设置"]
+if "workspace_page" not in st.session_state:
+    st.session_state["workspace_page"] = "评测批次" if store.list() else "评测方案"
+page = st.sidebar.radio("工作区", navigation_items, key="workspace_page")
+st.sidebar.divider()
 cfg = get_config()
+if page == "评测批次":
+    show_batch_center(cfg)
+    st.stop()
+if page == "人工 QC":
+    show_qc_center()
+    st.stop()
+if page == "参考资料":
+    show_reference_center()
+    st.stop()
+if page == "系统设置":
+    st.title("系统设置")
+    st.caption("模型连接参数在左侧配置。批次创建后会保存不含明文 Key 的配置快照。")
+    st.info("线上部署时请配置 JUDGE_SECRET_KEY，用于加密批次凭据；更换该值后，已有凭据将无法解密。")
+    st.stop()
 st.title("裁判工作台")
-st.caption("任意表头 · 自定义规则 · 参考资料 · 可追溯的批量评测")
+st.caption("评测方案 · Judge 规则 · 参考资料 · 可追溯的批量评测")
 if cfg.mock:
     st.info("当前为演示模式：不消耗API费用，不产生真实评分或通过结论。切换侧栏后可使用自己的模型。")
 
@@ -299,6 +592,11 @@ with run_tab:
         confirmed = st.session_state.get("confirmed") == digest([plan.model_dump(), ds.fingerprint])
         if not confirmed:
             st.warning("文件或方案尚未确认。请先完成③；修改后需重新确认。")
+        batch_name = st.text_input("批次名称", value=f"{plan.name} · {time.strftime('%Y-%m-%d')}", max_chars=80,
+                                   help="批次名称后续可以修改；运行配置和资料快照不会随名称变化。")
+        batch_description = st.text_area("批次说明（可选）", height=80,
+                                         placeholder="例如：11 月教育场景回归，重点验证人设和知识准确性")
+        batch_tags_text = st.text_input("标签（可选，用逗号分隔）", placeholder="教育, 月度回归")
         first, last = st.columns(2)
         begin = first.number_input("起始数据行（第1条起）", 1, len(ds.rows), 1)
         end = last.number_input("结束数据行", begin, len(ds.rows), len(ds.rows))
@@ -320,8 +618,12 @@ with run_tab:
         if suffix and not re.fullmatch(r"[\w.-]{1,40}", suffix):
             st.warning("后缀只允许字母、数字、中文、下划线、点或短横线")
         consent_run = st.checkbox("确认：所选证据可发送给配置的API；允许将提测文件、方案、资料和结果保存在本机，以便恢复任务")
+        save_credential = st.checkbox("加密保存本批次 API Key，供恢复和重新运行使用（保存后不可查看）",
+                                      value=not cfg.mock, disabled=cfg.mock)
         if st.button("创建并开始评测", type="primary", disabled=not (confirmed and consent_run)):
             try:
+                if not batch_name.strip():
+                    raise ValueError("请填写批次名称")
                 selected = sorted(set(int(s.strip())-1 for s in selection.split(",") if s.strip())) if selection else list(range(begin-1, end))
                 if not selected or any(i < 0 or i >= len(ds.rows) for i in selected):
                     raise ValueError("选择的数据行超出范围")
@@ -346,7 +648,11 @@ with run_tab:
                             "collision": "overwrite" if existing_mode != "新版本列（保留旧结果）" else "new"}
                 safe_plan = Plan.model_validate(redact(plan.model_dump(), cfg.api_key))
                 safe_documents = redact(documents, cfg.api_key)
-                job_id = store.create(ds, safe_plan, safe_documents, redact(settings, cfg.api_key), selected, anchor)
+                tags = [tag.strip() for tag in re.split(r"[,，]", batch_tags_text) if tag.strip()]
+                job_id = store.create(ds, safe_plan, safe_documents, redact(settings, cfg.api_key), selected, anchor,
+                                      batch_name=batch_name, description=batch_description, tags=tags)
+                if save_credential and cfg.api_key:
+                    store.save_api_key(job_id, cfg.api_key)
                 registry().launch(store, job_id, cfg)
                 st.session_state["active_job"] = job_id
                 st.success("已启动；可以在下方查看进度")
@@ -394,19 +700,22 @@ with run_tab:
                 if st.button("恢复本次运行", key="restart_"+job_id):
                     try:
                         saved_cfg = APIConfig.model_validate(meta["settings"]["api"])
-                        saved_cfg.api_key = cfg.api_key
+                        saved_cfg.api_key = store.load_api_key(job_id) or cfg.api_key
+                        if not saved_cfg.mock and not saved_cfg.api_key:
+                            raise ValueError("没有可复用的历史 Key，请先在左侧输入 API Key")
                         registry().launch(store, job_id, saved_cfg, retry_mode)
-                        st.success("恢复中；使用该批次原模型、方案和资料，仅Key取自当前输入")
+                        st.success("恢复中；使用该批次原模型、方案和资料。已保存的历史 Key 会直接复用且不会显示。")
                     except Exception as e:
                         st.error(str(e) if isinstance(e, ValueError) else "恢复失败")
             if worker and worker.error:
                 st.error(worker.error)
             if not results:
                 return
+            qc_values = store.qc_results(job_id)
             filter_name = st.selectbox("筛选结果", ["全部", "通过", "不通过", "需要人工复核", "失败/证据不足"], key="filter_"+job_id)
             view = {}
             for i, p in results.items():
-                f = p["flat"]
+                f = {**p["flat"], **qc_export_fields(qc_values.get(i))}
                 if filter_name == "通过" and f.get("judge_overall_pass") is not True:
                     continue
                 if filter_name == "不通过" and f.get("judge_overall_pass") is not False:
@@ -444,7 +753,7 @@ with run_tab:
             export_key = digest([job_id, len(results), export_anchor, export_suffix, results])
             if st.button("生成结果文件", key="export_"+job_id):
                 try:
-                    flat = {i: p["flat"] for i, p in results.items()}
+                    flat = {i: {**p["flat"], **qc_export_fields(qc_values.get(i))} for i, p in results.items()}
                     content, filename = export_dataset(dataset, flat, export_anchor, export_suffix, collision=meta["settings"].get("collision", "new"))
                     main_export = (content, filename)
                     bad = [i for i, f in flat.items() if f.get("judge_needs_review") or f.get("judge_overall_pass") is False]

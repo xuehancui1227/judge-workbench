@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from jsonschema import validate
 
-from .files import display, load_dataset
+from .files import display, load_job_dataset
 from .llm import CallFailure, Client, redact
 from .models import APIConfig, Plan, result_schema
 from .references import ReferenceIndex
@@ -192,13 +192,14 @@ class JobWorker:
     def _run(self):
         try:
             meta = self.store.meta(self.job_id)
-            ds = load_dataset((self.store.path(self.job_id)/"source.bin").read_bytes(), meta["filename"],
-                              meta["sheet"], meta["header_row"], meta["json_root"])
+            ds = load_job_dataset((self.store.path(self.job_id)/"source.bin").read_bytes(), meta)
             plan = Plan.model_validate(meta["plan"])
             client = Client(self.config)
             references = ReferenceIndex(meta["references"])
             existing = self.store.results(self.job_id)
             def needed(i):
+                if self.retry_mode == "all":
+                    return True
                 if i not in existing:
                     return True
                 if self.retry_mode == "failed":

@@ -52,6 +52,8 @@ class Dataset:
     rows: list[dict]
     row_numbers: list[int]
     json_root: str = ""
+    selected_sheets: list[str] | None = None
+    row_sheets: list[str] | None = None
 
     @property
     def columns(self):
@@ -121,6 +123,43 @@ def load_dataset(data: bytes, filename: str, sheet: str = "", header_row: int = 
     return Dataset(filename, data, sheet, header_row, labels, rows, indices, json_root)
 
 
+def load_multi_sheet_dataset(data: bytes, filename: str, sheets: list[str], header_row: int = 1) -> Dataset:
+    """Load several Excel sheets as one evaluation dataset.
+
+    The first release intentionally requires identical headers so one frozen
+    mapping remains valid for every selected sheet. Row locations are retained
+    so a full export can write results back to the original worksheets.
+    """
+    clean = list(dict.fromkeys(sheet for sheet in sheets if sheet))
+    if len(clean) <= 1:
+        dataset = load_dataset(data, filename, clean[0] if clean else "", header_row)
+        dataset.selected_sheets = [dataset.sheet]
+        dataset.row_sheets = [dataset.sheet] * len(dataset.rows)
+        return dataset
+    if Path(filename).suffix.lower() != ".xlsx":
+        raise ValueError("多工作表仅适用于 Excel 文件")
+    parts = [load_dataset(data, filename, sheet, header_row) for sheet in clean]
+    expected = parts[0].labels
+    mismatch = [part.sheet for part in parts[1:] if part.labels != expected]
+    if mismatch:
+        raise ValueError("多工作表批量评测要求所选工作表表头一致；表头不同的工作表请拆分批次：" + "、".join(mismatch))
+    rows, row_numbers, row_sheets = [], [], []
+    for part in parts:
+        rows.extend(part.rows)
+        row_numbers.extend(part.row_numbers)
+        row_sheets.extend([part.sheet] * len(part.rows))
+    return Dataset(filename, data, "、".join(clean), header_row, expected, rows,
+                   row_numbers, "", clean, row_sheets)
+
+
+def load_job_dataset(data: bytes, meta: dict) -> Dataset:
+    sheets = meta.get("sheets") or ([meta.get("sheet")] if meta.get("sheet") else [])
+    if len(sheets) > 1:
+        return load_multi_sheet_dataset(data, meta["filename"], sheets, meta["header_row"])
+    return load_dataset(data, meta["filename"], sheets[0] if sheets else meta.get("sheet", ""),
+                        meta["header_row"], meta.get("json_root", ""))
+
+
 def safe_cell(v):
     if isinstance(v, (dict, list)):
         return json.dumps(v, ensure_ascii=False, default=str)
@@ -153,15 +192,16 @@ def export_dataset(ds: Dataset, results: dict[int, dict], anchor: str, suffix: s
         # Filter exports are intentionally new CSVs; full export preserves source workbook.
         out = io.StringIO(newline="")
         writer = csv.writer(out)
-        writer.writerow([*ds.labels, *names])
+        multi = bool(ds.row_sheets and len(set(ds.row_sheets)) > 1)
+        writer.writerow([*(["来源工作表"] if multi else []), *ds.labels, *names])
         for i in only_rows:
-            cells = [*[display(v) for v in ds.rows[i].values()],
+            cells = [*([ds.row_sheets[i]] if multi else []), *[display(v) for v in ds.rows[i].values()],
                      *[display(results.get(i, {}).get(k)) for k in keys]]
             writer.writerow(["'"+v if v.startswith(("=", "+", "-", "@", "\t", "\r")) else v for v in cells])
         return out.getvalue().encode("utf-8-sig"), "待复核与异常.csv"
     if ext == ".xlsx":
         wb = load_workbook(io.BytesIO(ds.content), data_only=False)
-        ws = wb[ds.sheet]
+        target_sheets = ds.selected_sheets or [ds.sheet]
         new_names = [n for n in names if n not in ds.labels]
         middle = position < len(ds.labels) and bool(new_names)
         if middle:
@@ -170,16 +210,18 @@ def export_dataset(ds: Dataset, results: dict[int, dict], anchor: str, suffix: s
                 s.tables or s._charts or s._images or s._pivots or s.auto_filter.ref or
                 len(s.conditional_formatting) or len(s.data_validations.dataValidation)
                 for s in wb))
-            if has_formulas or complex_objects or ws.merged_cells.ranges:
+            if has_formulas or complex_objects or any(wb[name].merged_cells.ranges for name in target_sheets):
                 raise ValueError("原工作簿含公式、合并区域或复杂对象，中间插列可能损坏引用。请将插入位置改为最右列后再导出；原文件未修改。")
-            # openpyxl doesn't move widths with insert_cols.
-            widths = {i: copy(ws.column_dimensions[ws.cell(1, i).column_letter])
-                      for i in range(position+1, ws.max_column+1)}
-            ws.insert_cols(position+1, len(new_names))
-            for old_i, dimension in sorted(widths.items(), reverse=True):
-                letter = ws.cell(1, old_i+len(new_names)).column_letter
-                dimension.index = letter
-                ws.column_dimensions[letter] = dimension
+            for sheet_name in target_sheets:
+                ws = wb[sheet_name]
+                # openpyxl doesn't move widths with insert_cols.
+                widths = {i: copy(ws.column_dimensions[ws.cell(1, i).column_letter])
+                          for i in range(position+1, ws.max_column+1)}
+                ws.insert_cols(position+1, len(new_names))
+                for old_i, dimension in sorted(widths.items(), reverse=True):
+                    letter = ws.cell(1, old_i+len(new_names)).column_letter
+                    dimension.index = letter
+                    ws.column_dimensions[letter] = dimension
         destinations = {}
         for name in names:
             if name in ds.labels:
@@ -187,13 +229,16 @@ def export_dataset(ds: Dataset, results: dict[int, dict], anchor: str, suffix: s
                 destinations[name] = old + (len(new_names) if middle and old > position else 0)
             else:
                 destinations[name] = position+new_names.index(name)+1
-        for name, col in destinations.items():
-            c = ws.cell(ds.header_row, col, name)
-            c.font = Font(bold=True, color="243B53")
-            c.fill = PatternFill("solid", fgColor="EAF0F5")
-            c.alignment = Alignment(wrap_text=True, vertical="top")
-            ws.column_dimensions[c.column_letter].width = 24 if "reason" not in name else 48
+        for sheet_name in target_sheets:
+            ws = wb[sheet_name]
+            for name, col in destinations.items():
+                c = ws.cell(ds.header_row, col, name)
+                c.font = Font(bold=True, color="243B53")
+                c.fill = PatternFill("solid", fgColor="EAF0F5")
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+                ws.column_dimensions[c.column_letter].width = 24 if "reason" not in name else 48
         for i, result in results.items():
+            ws = wb[ds.row_sheets[i]] if ds.row_sheets else wb[ds.sheet]
             for key, name in zip(keys, names):
                 value = safe_cell(result.get(key))
                 if isinstance(value, str) and len(value) > 32767:
