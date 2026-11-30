@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: judge-workbench-xuehancui1227
+    name: nlpjudge-xuehan
     runtime: python
     region: singapore
     plan: free
