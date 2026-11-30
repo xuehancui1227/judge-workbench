@@ -17,6 +17,8 @@
 
 云端部署时不要上传 `.env`，请在部署平台的环境变量中设置 `JUDGE_LOGIN_KEY`。可选用 `JUDGE_LOGIN_TTL` 设置会话有效期（秒，默认 43200），并在全程 HTTPS 的环境中设置 `JUDGE_COOKIE_SECURE=true`。更换登录密钥会使已有登录会话立即失效。
 
+仓库内的 `render.yaml` 可将新版 FastAPI + React 工作台部署为 Render Web Service。Blueprint 创建时需在 Render 控制台填写 `JUDGE_LOGIN_KEY`；`JUDGE_SECRET_KEY` 由 Render 自动生成。免费实例的本地文件系统是临时的，休眠、重启或重新部署会清除批次、上传文件和 SQLite 数据，只适合预览；生产环境需升级并挂载持久化磁盘，或改用外部数据库与对象存储。
+
 Windows启动文件使用ASCII和CRLF换行，环境检查由 `launcher.py` 完成。请勿将 `.bat` 改为LF换行；可运行 `start.bat --check` 仅检查环境。浏览器会在服务就绪后打开。
 
 如需手动启动新版工作台：

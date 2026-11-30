@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: judge-workbench-xuehancui1227
+    runtime: python
+    region: singapore
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.9
+      - key: JUDGE_LOGIN_KEY
+        sync: false
+      - key: JUDGE_LOGIN_TTL
+        value: 43200
+      - key: JUDGE_COOKIE_SECURE
+        value: "true"
+      - key: JUDGE_SECRET_KEY
+        generateValue: true
