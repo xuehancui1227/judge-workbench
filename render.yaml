@@ -10,11 +10,5 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: 3.13.9
-      - key: JUDGE_LOGIN_KEY
-        sync: false
-      - key: JUDGE_LOGIN_TTL
-        value: 43200
-      - key: JUDGE_COOKIE_SECURE
-        value: "true"
       - key: JUDGE_SECRET_KEY
         generateValue: true

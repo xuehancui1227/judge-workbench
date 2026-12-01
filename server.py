@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import hashlib
-import hmac
 import os
 import re
 import time
@@ -13,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -39,56 +37,11 @@ store = Store(DATA_ROOT / "jobs")
 registry = Registry()
 app = FastAPI(title="Judge Workbench API", version="2.0")
 summary_cache: dict[str, tuple[tuple[int, ...], dict]] = {}
-SESSION_COOKIE = "judge_workbench_session"
-try:
-    SESSION_TTL = max(300, min(int(os.environ.get("JUDGE_LOGIN_TTL", "43200")), 7 * 24 * 3600))
-except ValueError:
-    SESSION_TTL = 43200
-
-
-def configured_login_key() -> str:
-    return os.environ.get("JUDGE_LOGIN_KEY", "").strip()
-
-
-def session_token(key: str, expires: int) -> str:
-    signature = hmac.new(key.encode("utf-8"), f"judge-workbench:{expires}".encode("utf-8"),
-                         hashlib.sha256).hexdigest()
-    return f"{expires}.{signature}"
-
-
-def session_authenticated(request: Request) -> bool:
-    key = configured_login_key()
-    raw = request.cookies.get(SESSION_COOKIE, "")
-    try:
-        expires_text, signature = raw.split(".", 1)
-        expires = int(expires_text)
-    except (ValueError, TypeError):
-        return False
-    if not key or expires < int(time.time()):
-        return False
-    expected = session_token(key, expires).split(".", 1)[1]
-    return hmac.compare_digest(signature, expected)
-
-
-def public_api_request(request: Request) -> bool:
-    path = request.url.path
-    if request.method == "OPTIONS" or path == "/api/health" or path.startswith("/api/auth/"):
-        return True
-    if path in {"/api/datasets/inspect", "/api/rules/parse", "/api/connection/probe", "/api/drafts"}:
-        return True
-    if path.startswith("/api/plans/"):
-        return True
-    return path == "/api/batches" and request.method == "POST"
 
 
 @app.middleware("http")
-async def protect_history(request: Request, call_next):
-    authenticated = session_authenticated(request)
-    request.state.authenticated = authenticated
-    if request.url.path.startswith("/api/") and not public_api_request(request) and not authenticated:
-        response = JSONResponse(status_code=401, content={"detail": "请输入管理密钥后查看和操作历史批次"})
-    else:
-        response = await call_next(request)
+async def disable_api_cache(request: Request, call_next):
+    response = await call_next(request)
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers["Pragma"] = "no-cache"
@@ -101,10 +54,6 @@ class BatchPatch(BaseModel):
     tags: list[str] | None = None
     archived: bool | None = None
     manual_status: Literal["llm_done", "qc", "done"] | None = None
-
-
-class LoginRequest(BaseModel):
-    key: str = Field(min_length=1, max_length=256)
 
 
 class PlanRequest(BaseModel):
@@ -290,33 +239,6 @@ def batch_summary(item: dict) -> dict:
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
-
-
-@app.get("/api/auth/status")
-def auth_status(request: Request):
-    return {"authenticated": session_authenticated(request),
-            "configured": bool(configured_login_key())}
-
-
-@app.post("/api/auth/login")
-def auth_login(body: LoginRequest, request: Request, response: Response):
-    expected = configured_login_key()
-    if not expected:
-        raise HTTPException(503, "管理员尚未配置 JUDGE_LOGIN_KEY")
-    if not hmac.compare_digest(body.key, expected):
-        raise HTTPException(401, "登录密钥不正确")
-    expires = int(time.time()) + SESSION_TTL
-    secure = (request.url.scheme == "https" or
-              os.environ.get("JUDGE_COOKIE_SECURE", "").lower() in {"1", "true", "yes"})
-    response.set_cookie(SESSION_COOKIE, session_token(expected, expires), max_age=SESSION_TTL,
-                        httponly=True, secure=secure, samesite="strict", path="/")
-    return {"ok": True, "expires": expires}
-
-
-@app.post("/api/auth/logout")
-def auth_logout(response: Response):
-    response.delete_cookie(SESSION_COOKIE, path="/", samesite="strict")
-    return {"ok": True}
 
 
 @app.get("/api/batches")
@@ -700,7 +622,7 @@ def revise_existing_plan(body: PlanOperationRequest):
 
 
 @app.post("/api/plans/trial")
-def trial_plan(body: TrialRequest, request: Request):
+def trial_plan(body: TrialRequest):
     dataset, plan = plan_context(body)
     try:
         validate_mapping(plan, dataset.columns)
@@ -710,8 +632,6 @@ def trial_plan(body: TrialRequest, request: Request):
         raise HTTPException(400, "缺少模型配置")
     cfg = body.api.model_copy(deep=True)
     if body.source_batch_id:
-        if not request.state.authenticated:
-            raise HTTPException(401, "登录后才能复用历史批次的方案、参考资料和凭据")
         safe_job(body.source_batch_id)
     cfg.api_key = body.api_key or (store.load_api_key(body.source_batch_id)
                                   if body.source_batch_id and store.meta(body.source_batch_id).get("credential_saved") else "")
@@ -737,7 +657,7 @@ def trial_plan(body: TrialRequest, request: Request):
 
 
 @app.post("/api/batches")
-def create_batch(body: BatchRequest, request: Request):
+def create_batch(body: BatchRequest):
     path, draft = read_draft(body.draft_id)
     dataset = load_job_dataset((path / "source.bin").read_bytes(), draft)
     try:
@@ -748,8 +668,6 @@ def create_batch(body: BatchRequest, request: Request):
     cfg = body.api.model_copy(deep=True)
     template_meta = None
     if body.source_batch_id:
-        if not request.state.authenticated:
-            raise HTTPException(401, "登录后才能复用历史批次")
         safe_job(body.source_batch_id)
         template_meta = store.meta(body.source_batch_id)
     cfg.api_key = body.api_key or (store.load_api_key(body.source_batch_id)

@@ -18,17 +18,17 @@ def test_batch_windows_format():
 
 def test_launcher_loads_local_env_without_overriding_process_env(tmp_path, monkeypatch):
     (tmp_path / ".env").write_text(
-        "JUDGE_LOGIN_KEY=from-file\nJUDGE_LOGIN_TTL='1800'\nINVALID-KEY=nope\n",
+        "JUDGE_DATA_DIR=from-file\nJUDGE_SECRET_KEY='test-secret'\nINVALID-KEY=nope\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(launcher, "ROOT", tmp_path)
-    monkeypatch.setenv("JUDGE_LOGIN_KEY", "from-process")
-    monkeypatch.delenv("JUDGE_LOGIN_TTL", raising=False)
+    monkeypatch.setenv("JUDGE_DATA_DIR", "from-process")
+    monkeypatch.delenv("JUDGE_SECRET_KEY", raising=False)
 
     launcher.load_local_env()
 
-    assert os.environ["JUDGE_LOGIN_KEY"] == "from-process"
-    assert os.environ["JUDGE_LOGIN_TTL"] == "1800"
+    assert os.environ["JUDGE_DATA_DIR"] == "from-process"
+    assert os.environ["JUDGE_SECRET_KEY"] == "test-secret"
     assert "INVALID-KEY" not in os.environ
 
 

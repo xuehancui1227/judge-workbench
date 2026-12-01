@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   Archive, BookOpen, Check, ChevronDown, ChevronLeft, CircleHelp, Copy,
   Download, Edit3, FileJson, FileSpreadsheet, FileText, FlaskConical,
-  FolderArchive, LayoutDashboard, Lock, LogIn, LogOut, MoreHorizontal, Pause, Play, Plus,
+  FolderArchive, LayoutDashboard, MoreHorizontal, Pause, Play, Plus,
   RefreshCw, RotateCcw, Save, Search, Settings, ShieldCheck, SlidersHorizontal,
   Sparkles, Square, Trash2, Upload, UserCheck, X
 } from 'lucide-react'
@@ -58,18 +58,18 @@ function Empty({ icon: Icon = Sparkles, title, body, action }) {
   return <div className="empty"><span><Icon size={25} /></span><h3>{title}</h3><p>{body}</p>{action}</div>
 }
 
-function Sidebar({ page, setPage, pending, authenticated, onCreate, onLogin, onLogout }) {
+function Sidebar({ page, setPage, pending }) {
   const [menu, setMenu] = useState(false)
   return <aside className="sidebar">
     <div className="brand"><span className="brand-mark">J</span><div><strong>裁判工作台</strong><small>Judge Workbench</small></div></div>
-    <nav>{authenticated?navItems.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => setPage(id)}><Icon size={18} /><span>{label}</span>{id === 'qc' && pending > 0 && <em>{pending}</em>}</button>):<button className="active" onClick={onCreate}><Plus size={18}/><span>新建评测批次</span></button>}</nav>
-    <div className="user-wrap">{authenticated?<><button className="user" onClick={() => setMenu(!menu)}><span>XC</span><div><b>工作区管理员</b><small>已验证管理密钥</small></div><MoreHorizontal size={18} /></button>{menu && <div className="user-menu"><button onClick={() => { setPage('settings'); setMenu(false) }}><Settings size={17}/>工作区设置</button><button onClick={()=>{onLogout();setMenu(false)}}><LogOut size={17}/>退出管理模式</button><p>退出后仍可新建批次，但历史数据将被隐藏。</p></div>}</>:<button className="user guest-user" onClick={onLogin}><span><Lock size={15}/></span><div><b>访客模式</b><small>历史批次已保护</small></div><LogIn size={18}/></button>}</div>
+    <nav>{navItems.map(([id, label, Icon]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => setPage(id)}><Icon size={18} /><span>{label}</span>{id === 'qc' && pending > 0 && <em>{pending}</em>}</button>)}</nav>
+    <div className="user-wrap"><button className="user" onClick={() => setMenu(!menu)}><span>JW</span><div><b>共享工作区</b><small>无需登录</small></div><MoreHorizontal size={18} /></button>{menu && <div className="user-menu"><button onClick={() => { setPage('settings'); setMenu(false) }}><Settings size={17}/>工作区设置</button><p>当前所有访问者都可使用完整功能。</p></div>}</div>
   </aside>
 }
 
-function Topbar({ title, authenticated, onLogin, onLogout }) {
+function Topbar({ title }) {
   const [help, setHelp] = useState(false)
-  return <header className="topbar"><div><span>裁判工作台</span><b>/</b><strong>{title}</strong></div><div className="top-actions"><div className="help-wrap"><button aria-label="使用帮助" onClick={() => setHelp(!help)}><CircleHelp size={18} /></button>{help && <div className="help-popover"><b>操作指南</b><ol><li>访客无需登录即可新建批次，但不能读取历史批次。</li><li>输入管理密钥后可查看所有批次、人工 QC 和完整配置。</li><li>新建批次：上传文件，可多选同表头工作表。</li><li>配置规则与模型：生成方案或导入已有方案，并测试连接。</li><li>检查方案：依次核对字段、维度、规则，先试跑 10 条，最后再用自然语言修改。</li></ol><p>API Key 与登录密钥均不会显示在页面或导出结果中。</p><button onClick={() => setHelp(false)}>知道了</button></div>}</div><button className={`auth-action ${authenticated?'signed-in':''}`} onClick={authenticated?onLogout:onLogin}>{authenticated?<><LogOut size={16}/>退出登录</>:<><Lock size={16}/>管理登录</>}</button><span className="online"><i />服务正常</span></div></header>
+  return <header className="topbar"><div><span>裁判工作台</span><b>/</b><strong>{title}</strong></div><div className="top-actions"><div className="help-wrap"><button aria-label="使用帮助" onClick={() => setHelp(!help)}><CircleHelp size={18} /></button>{help && <div className="help-popover"><b>操作指南</b><ol><li>新建批次：上传文件，可多选同表头工作表。</li><li>配置规则与模型：生成方案或导入已有方案，并测试连接。</li><li>检查方案：依次核对字段、维度、规则，先试跑 10 条，最后再用自然语言修改。</li><li>LLM 运行完成后，在人工 QC 中处理复核条目并输出结果。</li></ol><p>API Key 不会显示在页面或导出结果中。</p><button onClick={() => setHelp(false)}>知道了</button></div>}</div><span className="online"><i />服务正常</span></div></header>
 }
 
 function Metric({ label, value, note, tone }) {
@@ -289,29 +289,12 @@ function PlansPage({ onCreate }) { return <><div className="page-head"><div><sma
 
 function ReferencesPage() { const [items,setItems]=useState([]); useEffect(()=>{api('/api/references').then(x=>setItems(x.items))},[]); return <><div className="page-head"><div><small>REFERENCE LIBRARY</small><h1>参考资料</h1><p>按批次查看已经冻结的知识库、规范和标准答案快照。</p></div></div><section className="panel card">{items.length?<div className="reference-grid">{items.map((x,i)=><div key={i}><span>REF</span><b>{x.name}</b><small>{x.batch}</small><p>{x.mode} · {x.chunks} 个片段</p></div>)}</div>:<Empty icon={BookOpen} title="暂无参考资料快照" body="新建批次时上传参考资料，系统会随批次冻结。"/>}</section></> }
 
-function SettingsPage() { return <><div className="page-head"><div><small>WORKSPACE SETTINGS</small><h1>系统设置</h1><p>运行环境、凭据策略与数据存储说明。</p></div></div><div className="content-grid"><section className="panel card wide"><div className="section-title"><div><small>SECURITY</small><h2>凭据安全</h2></div><ShieldCheck/></div><div className="definition"><div><span>管理登录</span><p>登录密钥由环境变量 JUDGE_LOGIN_KEY 配置；访客只能新建批次，不能访问历史数据。</p></div><div><span>API Key</span><p>按批次加密保存，界面、日志和导出中均不可查看。</p></div><div><span>线上主密钥</span><p>通过环境变量 JUDGE_SECRET_KEY 配置；更换后旧凭据不可解密。</p></div><div><span>重新运行</span><p>直接复用批次历史 Key，不额外执行连接校验。</p></div></div></section><section className="panel card"><div className="section-title"><div><small>STORAGE</small><h2>当前存储</h2></div></div><p className="muted">当前使用本地文件与 SQLite。云端生产环境还需要接入持久化磁盘或外部数据库。</p></section></div></> }
-
-function GuestHome({ onCreate, onLogin, created }) {
-  return <><div className="guest-hero panel"><div className="guest-lock"><Lock size={28}/></div><small>GUEST ACCESS</small><h1>访客可以新建评测，历史数据需要验证</h1><p>你可以直接创建并运行新的评测批次。已有批次、运行结果、人工 QC、参考资料和工作区设置均受管理密钥保护。</p><div><button className="primary" onClick={onCreate}><Plus size={18}/>新建评测批次</button><button className="ghost" onClick={onLogin}><Lock size={17}/>输入管理密钥</button></div></div>{created&&<div className="guest-success panel"><Check size={22}/><div><b>评测批次已创建并开始运行</b><p>为保护历史数据，访客模式不显示新批次详情。输入管理密钥后可查看运行进度和结果。</p></div><button className="ghost" onClick={onLogin}>登录查看</button></div>}<div className="guest-grid"><article className="panel"><Upload/><b>无需登录即可新建</b><p>上传数据、配置规则和模型并启动评测。</p></article><article className="panel"><ShieldCheck/><b>服务端保护历史数据</b><p>直接访问历史接口也必须先完成密钥验证。</p></article><article className="panel"><Lock/><b>验证后恢复完整功能</b><p>查看所有批次、QC 队列、结果与配置快照。</p></article></div></>
-}
-
-function LoginModal({ open, onClose, onLoggedIn, configured }) {
-  const [key,setKey]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState('')
-  useEffect(()=>{if(open){setKey('');setError('')}},[open])
-  if(!open)return null
-  const submit=async event=>{event.preventDefault();setBusy(true);setError('');try{await api('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({key})});onLoggedIn()}catch(e){setError(e.message)}finally{setBusy(false)}}
-  return <div className="modal-backdrop login-backdrop"><form className="modal login-modal" onSubmit={submit}><div className="modal-head"><div><small>ADMIN ACCESS</small><h2>管理密钥登录</h2></div><button type="button" onClick={onClose}><X/></button></div><div className="login-body"><span className="login-mark"><Lock/></span><h3>验证后查看全部历史批次</h3><p>密钥只发送到当前工作台服务器，并通过 HttpOnly 会话保持登录；页面不会保存或展示密钥。</p><label>登录密钥<input autoFocus type="password" value={key} onChange={e=>setKey(e.target.value)} placeholder="请输入管理密钥" autoComplete="current-password"/></label>{!configured&&<div className="alert error">管理员尚未配置登录密钥。请先设置环境变量 JUDGE_LOGIN_KEY 并重启服务。</div>}{error&&<div className="alert error">{error}</div>}<button className="primary full" disabled={busy||!key.trim()||!configured}>{busy?'验证中…':'验证并进入工作区'}</button><button type="button" className="plain-link" onClick={onClose}>暂不登录，继续使用访客模式</button></div></form></div>
-}
+function SettingsPage() { return <><div className="page-head"><div><small>WORKSPACE SETTINGS</small><h1>系统设置</h1><p>运行环境、凭据策略与数据存储说明。</p></div></div><div className="content-grid"><section className="panel card wide"><div className="section-title"><div><small>SECURITY</small><h2>凭据安全</h2></div><ShieldCheck/></div><div className="definition"><div><span>访问模式</span><p>当前不设置登录密钥，所有访问者均可使用完整功能。</p></div><div><span>API Key</span><p>按批次加密保存，界面、日志和导出中均不可查看。</p></div><div><span>线上主密钥</span><p>通过环境变量 JUDGE_SECRET_KEY 配置；更换后旧凭据不可解密。</p></div><div><span>重新运行</span><p>直接复用批次历史 Key，不额外执行连接校验。</p></div></div></section><section className="panel card"><div className="section-title"><div><small>STORAGE</small><h2>当前存储</h2></div></div><p className="muted">当前使用本地文件与 SQLite。云端生产环境还需要接入持久化磁盘或外部数据库。</p></section></div></> }
 
 export default function App() {
-  const [page,setPage]=useState('batches'),[pending,setPending]=useState(0),[newBatch,setNewBatch]=useState(false),[templateId,setTemplateId]=useState(''),[created,setCreated]=useState(null)
-  const [auth,setAuth]=useState(null),[loginOpen,setLoginOpen]=useState(false)
-  useEffect(()=>{api('/api/auth/status').then(setAuth).catch(()=>setAuth({authenticated:false,configured:false}))},[])
-  if(auth===null)return <div className="auth-boot"><span className="brand-mark">J</span><b>正在打开裁判工作台…</b></div>
-  const title=auth.authenticated?(navItems.find(x=>x[0]===page)?.[1]||'评测批次'):'访客新建评测'
-  const handleCreated=id=>{setCreated(id);if(auth.authenticated)setPage('batches')}
+  const [page,setPage]=useState('batches'),[pending,setPending]=useState(0),[newBatch,setNewBatch]=useState(false),[templateId,setTemplateId]=useState('')
+  const title=navItems.find(x=>x[0]===page)?.[1]||'评测批次'
+  const handleCreated=()=>setPage('batches')
   const openNew=sourceId=>{setTemplateId(sourceId||'');setNewBatch(true)}
-  const loggedIn=async()=>{const status=await api('/api/auth/status');setAuth(status);setLoginOpen(false);setPage('batches');setCreated(null)}
-  const logout=async()=>{try{await api('/api/auth/logout',{method:'POST'})}finally{setAuth(value=>({...value,authenticated:false}));setPage('batches');setPending(0);setTemplateId('')}}
-  return <div className="app"><Sidebar page={page} setPage={setPage} pending={pending} authenticated={auth.authenticated} onCreate={()=>openNew()} onLogin={()=>setLoginOpen(true)} onLogout={logout}/><main><Topbar title={title} authenticated={auth.authenticated} onLogin={()=>setLoginOpen(true)} onLogout={logout}/><div className="content">{!auth.authenticated?<GuestHome onCreate={()=>openNew()} onLogin={()=>setLoginOpen(true)} created={Boolean(created)}/>:<>{page==='batches'&&<BatchCenter onCreate={()=>openNew()} onReuse={openNew} onPending={setPending}/>} {page==='plans'&&<PlansPage onCreate={()=>openNew()}/>} {page==='qc'&&<QCWorkspace onPending={setPending}/>} {page==='references'&&<ReferencesPage/>} {page==='settings'&&<SettingsPage/>}</>}</div></main><NewBatchModal open={newBatch} templateId={auth.authenticated?templateId:''} onClose={()=>{setNewBatch(false);setTemplateId('')}} onCreated={handleCreated}/><LoginModal open={loginOpen} configured={auth.configured} onClose={()=>setLoginOpen(false)} onLoggedIn={loggedIn}/></div>
+  return <div className="app"><Sidebar page={page} setPage={setPage} pending={pending}/><main><Topbar title={title}/><div className="content">{page==='batches'&&<BatchCenter onCreate={()=>openNew()} onReuse={openNew} onPending={setPending}/>} {page==='plans'&&<PlansPage onCreate={()=>openNew()}/>} {page==='qc'&&<QCWorkspace onPending={setPending}/>} {page==='references'&&<ReferencesPage/>} {page==='settings'&&<SettingsPage/>}</div></main><NewBatchModal open={newBatch} templateId={templateId} onClose={()=>{setNewBatch(false);setTemplateId('')}} onCreated={handleCreated}/></div>
 }
