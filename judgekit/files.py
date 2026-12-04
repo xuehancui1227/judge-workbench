@@ -74,18 +74,44 @@ def workbook_sheets(data: bytes) -> list[str]:
     return load_workbook(io.BytesIO(data), read_only=True, data_only=False).sheetnames
 
 
+def excel_grid(data: bytes, sheet: str, header_row: int):
+    """Read an Excel sheet, retrying when cached worksheet dimensions are stale.
+
+    Some third-party generators write a valid worksheet body but leave the
+    `<dimension>` metadata as A1:A1. openpyxl's read-only reader trusts that
+    metadata and therefore exposes only the first cell. Keep the efficient
+    read-only path for normal workbooks and retry in regular mode only when the
+    reported range cannot contain a data row below the requested header.
+    """
+    workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False)
+    try:
+        worksheet = workbook[sheet or workbook.sheetnames[0]]
+        grid = list(worksheet.iter_rows(values_only=True))
+        selected_sheet = worksheet.title
+        suspicious = (worksheet.max_row <= header_row or len(grid) <= header_row)
+    finally:
+        workbook.close()
+    if not suspicious:
+        return selected_sheet, grid
+
+    workbook = load_workbook(io.BytesIO(data), read_only=False, data_only=False)
+    try:
+        worksheet = workbook[sheet or workbook.sheetnames[0]]
+        return worksheet.title, list(worksheet.iter_rows(values_only=True))
+    finally:
+        workbook.close()
+
+
 def load_dataset(data: bytes, filename: str, sheet: str = "", header_row: int = 1,
                  json_root: str = "") -> Dataset:
     check_file(data, filename)
     ext = Path(filename).suffix.lower()
     indices = []
     if ext == ".xlsx":
-        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=False)
-        ws = wb[sheet or wb.sheetnames[0]]
-        if ws.max_column > 1000 or ws.max_row > 100001:
+        sheet, grid = excel_grid(data, sheet, header_row)
+        width = max((len(row) for row in grid), default=0)
+        if width > 1000 or len(grid) > 100001:
             raise ValueError("第一版支持最多1000列、100000行，请先缩小数据范围")
-        sheet = ws.title
-        grid = list(ws.iter_rows(values_only=True))
         if not grid or header_row < 1 or header_row > len(grid):
             raise ValueError("表头行不存在")
         labels = [display(v) or f"未命名列{i+1}" for i, v in enumerate(grid[header_row-1])]
@@ -94,7 +120,6 @@ def load_dataset(data: bytes, filename: str, sheet: str = "", header_row: int = 
             if any(v is not None for v in row):
                 indices.append(n)
                 values.append(row)
-        wb.close()
     elif ext == ".csv":
         grid = list(csv.reader(io.StringIO(text_decode(data))))
         if not grid or not 1 <= header_row <= len(grid):

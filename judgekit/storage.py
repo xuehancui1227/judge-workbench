@@ -31,7 +31,7 @@ class Store:
 
     def create(self, dataset, plan, documents, settings, selected, anchor,
                batch_name="", description="", tags=None, qc_required=True,
-               source_batch_id=""):
+               source_batch_id="", test_case_set_id=""):
         job_id = uuid.uuid4().hex
         path = self.path(job_id)
         path.mkdir(mode=0o700)
@@ -46,7 +46,8 @@ class Store:
                 "batch_name": (batch_name or plan.name).strip(),
                 "description": description.strip(), "tags": tags or [],
                 "archived": False, "credential_saved": False,
-                "qc_required": bool(qc_required), "source_batch_id": source_batch_id}
+                "qc_required": bool(qc_required), "source_batch_id": source_batch_id,
+                "test_case_set_id": test_case_set_id}
         meta["execution_hash"] = digest({"dataset": dataset.fingerprint, "plan": plan.model_dump(),
                                          "references": documents, "settings": settings})
         self.write_meta(job_id, meta)
@@ -110,7 +111,7 @@ class Store:
             return {i: json.loads(p) for i, p in db.execute("SELECT row_index,payload FROM results ORDER BY row_index")}
 
     def update_batch(self, job_id: str, *, name=None, description=None, tags=None, archived=None,
-                     manual_status=...):
+                     manual_status=..., test_case_set_id=...):
         meta = self.meta(job_id)
         if name is not None:
             name = name.strip()
@@ -130,6 +131,10 @@ class Store:
                 meta.pop("manual_status", None)
             else:
                 meta["manual_status"] = manual_status
+        if test_case_set_id is not ...:
+            if test_case_set_id and not re.fullmatch(r"[a-f0-9]{32}", test_case_set_id):
+                raise ValueError("无效的测试用例集编号")
+            meta["test_case_set_id"] = test_case_set_id or ""
         meta["updated"] = time.time()
         self.write_meta(job_id, meta)
 

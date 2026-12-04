@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,7 @@ from judgekit.plans import propose_plan, remap_plan, revise_plan, validate_mappi
 from judgekit.references import parse_reference
 from judgekit.references import ReferenceIndex
 from judgekit.storage import Store
+from judgekit.workspace import WorkspaceStore, dataset_records, guess_field_map
 from launcher import load_local_env
 
 load_local_env()
@@ -34,6 +35,7 @@ DATA_ROOT = Path(os.environ.get("JUDGE_DATA_DIR", str(ROOT / "data")))
 DRAFT_ROOT = DATA_ROOT / "drafts"
 DRAFT_ROOT.mkdir(parents=True, exist_ok=True)
 store = Store(DATA_ROOT / "jobs")
+workspace = WorkspaceStore(DATA_ROOT, store._credential_cipher)
 registry = Registry()
 app = FastAPI(title="Judge Workbench API", version="2.0")
 summary_cache: dict[str, tuple[tuple[int, ...], dict]] = {}
@@ -61,6 +63,7 @@ class PlanRequest(BaseModel):
     rules: str
     api: APIConfig
     api_key: str = ""
+    api_config_id: str = ""
 
 
 class PlanOperationRequest(BaseModel):
@@ -69,6 +72,7 @@ class PlanOperationRequest(BaseModel):
     api: APIConfig | None = None
     api_key: str = ""
     instruction: str = ""
+    api_config_id: str = ""
 
 
 class TrialRequest(PlanOperationRequest):
@@ -82,6 +86,7 @@ class TrialRequest(PlanOperationRequest):
 class ConnectionRequest(BaseModel):
     api: APIConfig
     api_key: str = ""
+    api_config_id: str = ""
 
 
 class BatchRequest(BaseModel):
@@ -105,6 +110,33 @@ class BatchRequest(BaseModel):
     collision: Literal["new", "overwrite", "skip"] = "new"
     qc_required: bool = False
     source_batch_id: str = ""
+    test_case_set_id: str = ""
+    api_config_id: str = ""
+
+
+class TestCaseSetPatch(BaseModel):
+    name: str | None = Field(default=None, max_length=80)
+    rows: list[dict] | None = None
+    field_map: dict[str, str] | None = None
+    status: Literal["draft", "ready", "archived"] | None = None
+
+
+class TestCaseExportRequest(BaseModel):
+    format: Literal["xlsx", "csv", "jsonl"] = "xlsx"
+    indices: list[int] | None = None
+
+
+class APIConfigRecord(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    display_name: str = Field(default="", max_length=80)
+    purposes: list[str]
+    defaults: list[str] = Field(default_factory=list)
+    config: APIConfig
+    api_key: str = ""
+
+
+class SavedConnectionRequest(BaseModel):
+    api_key: str = ""
 
 
 class RerunRequest(BaseModel):
@@ -203,6 +235,20 @@ def public_api(meta: dict) -> dict:
             if key != "api_key"}
 
 
+def resolve_api_config(config: APIConfig, api_key: str = "", config_id: str = "") -> APIConfig:
+    cfg = config.model_copy(deep=True)
+    if config_id:
+        try:
+            meta, saved_key = workspace.get_api_config(config_id, include_key=True)
+            cfg = APIConfig.model_validate(meta["config"])
+            cfg.api_key = api_key or saved_key
+        except (OSError, ValueError, KeyError) as error:
+            raise HTTPException(400, str(error))
+    else:
+        cfg.api_key = api_key
+    return cfg
+
+
 def batch_summary(item: dict) -> dict:
     job_id = item["id"]
     job_path = store.path(job_id)
@@ -241,6 +287,262 @@ def health():
     return {"status": "ok"}
 
 
+def case_bindings(case_id: str) -> list[dict]:
+    bindings = []
+    for item in store.list():
+        try:
+            meta = store.meta(item["id"])
+        except (OSError, ValueError):
+            continue
+        if meta.get("test_case_set_id") == case_id:
+            bindings.append({"id": item["id"], "name": item["name"],
+                             "created": item["created"], "archived": item["archived"]})
+    return bindings
+
+
+@app.get("/api/test-case-sets")
+def list_test_case_sets(include_archived: bool = False):
+    items = []
+    for item in workspace.list_case_sets():
+        if item.get("status") == "archived" and not include_archived:
+            continue
+        bindings = case_bindings(item["id"])
+        items.append({**item, "bound_batches": len(bindings)})
+    return {"items": items}
+
+
+@app.post("/api/test-case-sets/import")
+async def import_test_case_set(source: UploadFile = File(...), name: str = Form(default=""),
+                               header_row: int = Form(default=1),
+                               sheets_json: str = Form(default="")):
+    content = await source.read()
+    if not content:
+        raise HTTPException(400, "测试用例文件为空")
+    filename = source.filename or "测试用例"
+    try:
+        sheets = json.loads(sheets_json) if sheets_json else []
+        if filename.lower().endswith(".xlsx") and not sheets:
+            sheets = [workbook_sheets(content)[0]]
+        dataset = (load_multi_sheet_dataset(content, filename, sheets, header_row)
+                   if len(sheets) > 1 else
+                   load_dataset(content, filename, sheets[0] if sheets else "", header_row))
+        rows = dataset_records(dataset)
+        field_map = guess_field_map(dataset.labels)
+        case_id = workspace.create_case_set(
+            name or Path(filename).stem, rows, source="upload", filename=filename,
+            sheets=dataset.selected_sheets or [dataset.sheet], field_map=field_map, status="ready")
+    except (ValueError, IndexError, json.JSONDecodeError) as error:
+        raise HTTPException(400, str(error))
+    return workspace.get_case_set(case_id)
+
+
+@app.post("/api/test-case-sets/generate")
+async def generate_test_case_set(name: str = Form(...), requirements: str = Form(...),
+                                 count: int = Form(default=20),
+                                 api_config_id: str = Form(default=""),
+                                 documents: list[UploadFile] = File(default=[])):
+    if not requirements.strip():
+        raise HTTPException(400, "请填写测试用例生成要求")
+    if not 1 <= count <= 100:
+        raise HTTPException(400, "单次生成数量需在 1 到 100 之间")
+    excerpts = []
+    for upload in documents:
+        content = await upload.read()
+        try:
+            chunks = parse_reference(content, upload.filename or "requirements")
+        except ValueError as error:
+            raise HTTPException(400, f"要求文档 {upload.filename}：{error}")
+        excerpts.append({"name": upload.filename, "text": "\n".join(chunk.text for chunk in chunks)[:20000]})
+    if api_config_id:
+        try:
+            meta, key = workspace.get_api_config(api_config_id, include_key=True)
+            cfg = APIConfig.model_validate(meta["config"])
+            cfg.api_key = key
+        except (OSError, ValueError, KeyError) as error:
+            raise HTTPException(400, str(error))
+    else:
+        cfg = APIConfig(mock=True)
+    if cfg.mock:
+        rows = [{
+            "query": f"请根据要求处理测试场景 {index + 1}",
+            "expected_answer": "待人工补充或使用真实模型生成",
+            "test_goal": requirements.strip()[:300],
+            "reference": excerpts[0]["name"] if excerpts else "",
+            "category": "正常" if index % 5 < 3 else "边界" if index % 5 == 3 else "异常",
+            "difficulty": ["低", "中", "高"][index % 3],
+        } for index in range(count)]
+    else:
+        schema = {
+            "type": "object", "additionalProperties": False,
+            "properties": {"cases": {"type": "array", "minItems": count, "maxItems": count,
+                "items": {"type": "object", "additionalProperties": False,
+                    "properties": {
+                        "query": {"type": "string"}, "expected_answer": {"type": "string"},
+                        "test_goal": {"type": "string"}, "reference": {"type": "string"},
+                        "category": {"type": "string"}, "difficulty": {"type": "string"},
+                    },
+                    "required": ["query", "expected_answer", "test_goal", "reference", "category", "difficulty"]}},
+            }, "required": ["cases"],
+        }
+        system = ("你是测试用例设计专家。根据要求生成互不重复、可执行的测试用例，覆盖正常、边界和异常场景。"
+                  "query 是实际输入，expected_answer 是可核验 GT，test_goal 说明验证目标，reference 只引用已提供依据。"
+                  "只返回符合 schema 的 JSON。")
+        try:
+            result, _ = Client(cfg).complete(system, {
+                "requirements": requirements, "count": count, "documents": excerpts,
+            }, schema)
+            rows = result["cases"]
+        except CallFailure as error:
+            return JSONResponse(status_code=400, content={"detail": str(error), "diagnostics": error.details})
+        except Exception as error:
+            raise HTTPException(400, str(error) if isinstance(error, ValueError) else "测试用例生成失败")
+    case_id = workspace.create_case_set(
+        name, rows, source="ai", field_map=guess_field_map(list(rows[0])),
+        status="draft", requirements=requirements)
+    return workspace.get_case_set(case_id)
+
+
+@app.get("/api/test-case-sets/{case_id}")
+def get_test_case_set(case_id: str):
+    try:
+        item = workspace.get_case_set(case_id)
+    except (OSError, ValueError):
+        raise HTTPException(404, "测试用例集不存在")
+    return {**item, "bindings": case_bindings(case_id)}
+
+
+@app.patch("/api/test-case-sets/{case_id}")
+def update_test_case_set(case_id: str, body: TestCaseSetPatch):
+    try:
+        workspace.update_case_set(case_id, name=body.name, rows=body.rows,
+                                  field_map=body.field_map, status=body.status)
+        item = workspace.get_case_set(case_id)
+        return {**item, "bindings": case_bindings(case_id)}
+    except OSError:
+        raise HTTPException(404, "测试用例集不存在")
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+
+
+@app.delete("/api/test-case-sets/{case_id}")
+def delete_test_case_set(case_id: str):
+    if case_bindings(case_id):
+        raise HTTPException(409, "该用例集已绑定评测批次，请先归档；不能直接清除")
+    try:
+        workspace.delete_case_set(case_id)
+    except (OSError, ValueError):
+        raise HTTPException(404, "测试用例集不存在")
+    return {"ok": True}
+
+
+@app.post("/api/test-case-sets/{case_id}/export")
+def export_test_case_set(case_id: str, body: TestCaseExportRequest):
+    try:
+        content, filename, media = workspace.export_case_set(case_id, body.format, body.indices)
+    except OSError:
+        raise HTTPException(404, "测试用例集不存在")
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    encoded = __import__("urllib.parse").parse.quote(filename)
+    return Response(content, media_type=media,
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded}"})
+
+
+@app.post("/api/test-case-sets/{case_id}/draft")
+def create_draft_from_test_case_set(case_id: str):
+    try:
+        case_set, content, dataset = workspace.case_dataset(case_id)
+    except (OSError, ValueError):
+        raise HTTPException(404, "测试用例集不存在")
+    draft_id = uuid.uuid4().hex
+    path = DRAFT_ROOT / draft_id
+    path.mkdir(mode=0o700)
+    (path / "source.bin").write_bytes(content)
+    draft = {"id": draft_id, "filename": dataset.filename, "sheet": dataset.sheet,
+             "sheets": [dataset.sheet], "header_row": 1, "json_root": "",
+             "documents": [], "created": time.time(), "test_case_set_id": case_id}
+    (path / "draft.json").write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
+    preview = [{dataset.columns.get(key, key): display(value)[:500] for key, value in row.items()}
+               for row in dataset.rows[:5]]
+    return {"id": draft_id, "filename": dataset.filename, "sheet": dataset.sheet,
+            "sheets": [dataset.sheet], "rows": len(dataset.rows), "columns": dataset.columns,
+            "profile": dataset.profile(), "preview": preview, "references": [],
+            "test_case_set_id": case_id, "name": case_set["name"],
+            "field_map": case_set.get("field_map", {})}
+
+
+@app.post("/api/test-case-sets/{case_id}/bind/{job_id}")
+def bind_test_case_set_to_batch(case_id: str, job_id: str):
+    try:
+        workspace.get_case_set(case_id)
+    except (OSError, ValueError):
+        raise HTTPException(404, "测试用例集不存在")
+    safe_job(job_id)
+    worker = registry.workers.get(job_id)
+    if worker and worker.thread.is_alive():
+        raise HTTPException(409, "运行中的批次不能修改绑定关系")
+    try:
+        store.update_batch(job_id, test_case_set_id=case_id)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+    return {"ok": True, "note": "已建立追溯关系；不会修改该批次已经冻结的输入快照"}
+
+
+def public_model_config(meta: dict) -> dict:
+    return {**meta, "config": APIConfig.model_validate(meta["config"]).model_dump(),
+            "credential_saved": bool(meta.get("credential_saved"))}
+
+
+@app.get("/api/model-configs")
+def list_model_configs(purpose: str = ""):
+    return {"items": [public_model_config(item) for item in workspace.list_api_configs(purpose)]}
+
+
+@app.post("/api/model-configs")
+def create_model_config(body: APIConfigRecord):
+    try:
+        config_id = workspace.create_api_config(body.name, body.display_name, body.purposes,
+                                                body.config, body.api_key, body.defaults)
+        meta, _ = workspace.get_api_config(config_id)
+        return public_model_config(meta)
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+
+
+@app.put("/api/model-configs/{config_id}")
+def update_model_config(config_id: str, body: APIConfigRecord):
+    try:
+        workspace.update_api_config(config_id, name=body.name, display_name=body.display_name,
+                                    purposes=body.purposes, config=body.config,
+                                    api_key=body.api_key, defaults=body.defaults)
+        meta, _ = workspace.get_api_config(config_id)
+        return public_model_config(meta)
+    except OSError:
+        raise HTTPException(404, "API 配置不存在")
+    except ValueError as error:
+        raise HTTPException(400, str(error))
+
+
+@app.delete("/api/model-configs/{config_id}")
+def delete_model_config(config_id: str):
+    try:
+        workspace.delete_api_config(config_id)
+    except (OSError, ValueError):
+        raise HTTPException(404, "API 配置不存在")
+    return {"ok": True}
+
+
+@app.post("/api/model-configs/{config_id}/probe")
+def probe_saved_model_config(config_id: str, body: SavedConnectionRequest):
+    try:
+        meta, key = workspace.get_api_config(config_id, include_key=True)
+        cfg = APIConfig.model_validate(meta["config"])
+        cfg.api_key = body.api_key or key
+    except (OSError, ValueError, KeyError) as error:
+        raise HTTPException(400, str(error))
+    return asdict(probe_connection(cfg))
+
+
 @app.get("/api/batches")
 def list_batches(include_archived: bool = False):
     items = [item for item in store.list() if include_archived or not item["archived"]]
@@ -272,6 +574,7 @@ def get_batch(job_id: str):
         "created": meta["created"], "updated": meta.get("updated", meta["created"]),
         "qc_required": bool(meta.get("qc_required", True)),
         "source_batch_id": meta.get("source_batch_id", ""),
+        "test_case_set_id": meta.get("test_case_set_id", ""),
     }
     return {"summary": summary, "snapshot": snapshot, "rows": rows}
 
@@ -323,7 +626,8 @@ def clone_batch(job_id: str, body: CloneRequest | None = None):
                           batch_name=(body.name.strip() if body and body.name and body.name.strip()
                                       else (meta.get("batch_name") or meta["plan"]["name"]) + " · 副本"),
                           description=meta.get("description", ""), tags=meta.get("tags", []),
-                          qc_required=bool(meta.get("qc_required", True)), source_batch_id=job_id)
+                          qc_required=bool(meta.get("qc_required", True)), source_batch_id=job_id,
+                          test_case_set_id=meta.get("test_case_set_id", ""))
     if meta.get("credential_saved"):
         key = store.load_api_key(job_id)
         if key:
@@ -497,8 +801,7 @@ async def parse_rule_file(rule: UploadFile = File(...)):
 
 @app.post("/api/connection/probe")
 def test_connection(body: ConnectionRequest):
-    cfg = body.api.model_copy(deep=True)
-    cfg.api_key = body.api_key
+    cfg = resolve_api_config(body.api, body.api_key, body.api_config_id)
     report = probe_connection(cfg)
     return asdict(report)
 
@@ -556,8 +859,7 @@ async def create_draft(source: UploadFile = File(...), references: list[UploadFi
 def make_plan(body: PlanRequest):
     path, draft = read_draft(body.draft_id)
     dataset = load_job_dataset((path / "source.bin").read_bytes(), draft)
-    cfg = body.api.model_copy(deep=True)
-    cfg.api_key = body.api_key
+    cfg = resolve_api_config(body.api, body.api_key, body.api_config_id)
     if not cfg.mock and (not cfg.api_key or not cfg.model):
         raise HTTPException(400, "真实模式需要模型 ID 和 API Key")
     try:
@@ -596,8 +898,7 @@ def remap_existing_plan(body: PlanOperationRequest):
     dataset, plan = plan_context(body)
     if body.api is None:
         raise HTTPException(400, "缺少模型配置")
-    cfg = body.api.model_copy(deep=True)
-    cfg.api_key = body.api_key
+    cfg = resolve_api_config(body.api, body.api_key, body.api_config_id)
     try:
         updated = remap_plan(plan, dataset.profile(), Client(cfg))
     except Exception as error:
@@ -610,8 +911,7 @@ def revise_existing_plan(body: PlanOperationRequest):
     dataset, plan = plan_context(body)
     if body.api is None:
         raise HTTPException(400, "缺少模型配置")
-    cfg = body.api.model_copy(deep=True)
-    cfg.api_key = body.api_key
+    cfg = resolve_api_config(body.api, body.api_key, body.api_config_id)
     try:
         updated = revise_plan(plan, body.instruction, dataset.profile(), Client(cfg))
     except CallFailure as error:
@@ -630,11 +930,12 @@ def trial_plan(body: TrialRequest):
         raise HTTPException(400, str(error))
     if body.api is None:
         raise HTTPException(400, "缺少模型配置")
-    cfg = body.api.model_copy(deep=True)
+    cfg = resolve_api_config(body.api, body.api_key, body.api_config_id)
     if body.source_batch_id:
         safe_job(body.source_batch_id)
-    cfg.api_key = body.api_key or (store.load_api_key(body.source_batch_id)
-                                  if body.source_batch_id and store.meta(body.source_batch_id).get("credential_saved") else "")
+    if not cfg.api_key:
+        cfg.api_key = (store.load_api_key(body.source_batch_id)
+                       if body.source_batch_id and store.meta(body.source_batch_id).get("credential_saved") else "")
     if not cfg.mock and (not cfg.api_key or not cfg.model):
         raise HTTPException(400, "真实模式试跑需要模型 ID 和 API Key")
     _, draft = read_draft(body.draft_id)
@@ -665,13 +966,14 @@ def create_batch(body: BatchRequest):
         warnings = validate_mapping(plan, dataset.columns)
     except ValueError as error:
         raise HTTPException(400, str(error))
-    cfg = body.api.model_copy(deep=True)
+    cfg = resolve_api_config(body.api, body.api_key, body.api_config_id)
     template_meta = None
     if body.source_batch_id:
         safe_job(body.source_batch_id)
         template_meta = store.meta(body.source_batch_id)
-    cfg.api_key = body.api_key or (store.load_api_key(body.source_batch_id)
-                                  if template_meta and template_meta.get("credential_saved") else "")
+    if not cfg.api_key:
+        cfg.api_key = (store.load_api_key(body.source_batch_id)
+                       if template_meta and template_meta.get("credential_saved") else "")
     if not cfg.mock and (not cfg.api_key or not cfg.model):
         raise HTTPException(400, "真实模式需要模型 ID 和 API Key")
     if body.suffix and not re.fullmatch(r"[\w.-]{1,40}", body.suffix):
@@ -727,7 +1029,8 @@ def create_batch(body: BatchRequest):
     job_id = store.create(dataset, safe_plan, safe_documents, redact(settings, cfg.api_key),
                           selected, anchor, batch_name=body.name,
                           description=body.description, tags=body.tags,
-                          qc_required=body.qc_required, source_batch_id=body.source_batch_id)
+                          qc_required=body.qc_required, source_batch_id=body.source_batch_id,
+                          test_case_set_id=body.test_case_set_id or draft.get("test_case_set_id", ""))
     if body.save_credential and cfg.api_key:
         store.save_api_key(job_id, cfg.api_key)
     registry.launch(store, job_id, cfg)

@@ -1,5 +1,7 @@
 import io
 import json
+import re
+import zipfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -66,3 +68,30 @@ def test_xlsx_blank_rows_do_not_shift_results():
     actual = load_workbook(io.BytesIO(result)).active
     assert actual["C4"].value == "second"
     assert actual["C3"].value is None
+
+
+def test_xlsx_stale_a1_dimension_retries_regular_reader():
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "query"
+    sheet.append(["query", "GT"])
+    sheet.append(["去会议室", "调用导航工具"])
+    sheet.append(["停止导航", "调用暂停工具"])
+    original = io.BytesIO()
+    workbook.save(original)
+
+    malformed = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(original.getvalue()), "r") as source:
+        with zipfile.ZipFile(malformed, "w", zipfile.ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                content = source.read(item.filename)
+                if item.filename == "xl/worksheets/sheet1.xml":
+                    text = content.decode("utf-8")
+                    text = re.sub(r'<dimension ref="[^"]+"', '<dimension ref="A1:A1"', text, count=1)
+                    content = text.encode("utf-8")
+                target.writestr(item, content)
+
+    dataset = load_dataset(malformed.getvalue(), "stale-dimension.xlsx", "query")
+    assert dataset.labels == ["query", "GT"]
+    assert len(dataset.rows) == 2
+    assert dataset.rows[1]["c1"] == "停止导航"
